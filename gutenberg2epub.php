@@ -11,7 +11,7 @@ declare(strict_types=1);
  */
 
 // Erhöhen, wenn sich die Ausgabe ändert: Vorhandene EPUBs werden dann neu erzeugt.
-const G2E_VERSION = '5';
+const G2E_VERSION = '6';
 const XHTML_NS = 'http://www.w3.org/1999/xhtml';
 const EPUB_NS = 'http://www.idpf.org/2007/ops';
 
@@ -24,7 +24,7 @@ const DROP_TAGS = ['script', 'style', 'noscript', 'head', 'title', 'link', 'meta
 const STYLESHEET = <<<'CSS'
 body { margin: 0 3%; line-height: 1.4; }
 h1, h2, h3, h4, h5, h6 { text-align: center; margin: 1.5em 0 1em; line-height: 1.2; page-break-after: avoid; break-after: avoid; }
-p { margin: 0 0 .6em; text-align: justify; }
+p { margin: 0 0 .6em; text-align: justify; orphans: 2; widows: 2; }
 p.leer { margin: 0; line-height: .6; }
 img { max-width: 100%; height: auto; }
 hr { width: 30%; margin: 1.2em 35%; border: 0; border-top: 1px solid; }
