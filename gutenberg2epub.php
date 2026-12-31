@@ -11,7 +11,7 @@ declare(strict_types=1);
  */
 
 // Erhöhen, wenn sich die Ausgabe ändert: Vorhandene EPUBs werden dann neu erzeugt.
-const G2E_VERSION = '6';
+const G2E_VERSION = '7';
 const XHTML_NS = 'http://www.w3.org/1999/xhtml';
 const EPUB_NS = 'http://www.idpf.org/2007/ops';
 
@@ -272,13 +272,30 @@ function cleanLine(string $s): string
     return trim(preg_replace('/[\s\x{A0}]+/u', ' ', $s));
 }
 
+/** Entfernt HTML-Kommentare, auch solche, die nie geschlossen werden. */
+function stripComments(string $html): string
+{
+    // Jedes --> gehört zum nächsten <!-- davor. Ein vergessenes --> verschluckt so keinen Text.
+    $from = 0;
+    while (($end = strpos($html, '-->', $from)) !== false) {
+        $start = strrpos(substr($html, 0, $end), '<!--');
+        if ($start === false) {
+            $from = $end + 3;
+            continue;
+        }
+        $html = substr_replace($html, '', $start, $end + 3 - $start);
+        $from = $start;
+    }
+    return preg_replace('/<!--[^>]*>?/', '', $html);
+}
+
 /**
  * Schneidet den Buchtext aus einer Kapitelseite: alles zwischen der oberen und der unteren
  * zurück/weiter-Leiste. Ein <hr> im Text selbst beendet den Text nicht.
  */
 function extractBody(string $html, array &$warnings, string $file): string
 {
-    $html = preg_replace('/<!--.*?-->/s', '', $html);
+    $html = stripComments($html);
     $bar = '~<hr\b[^>]*#808080[^>]*>(?:&nbsp;|\s|\x{A0}|<a\b[^>]*>[^<]*</a>)*</hr>~iu';
     preg_match_all($bar, $html, $m, PREG_OFFSET_CAPTURE);
     $bars = $m[0];
@@ -328,7 +345,7 @@ function extractBody(string $html, array &$warnings, string $file): string
 /** Text ohne Tags und ohne jeden Leerraum, Grundlage der Vollständigkeitsprüfung. */
 function plainText(string $html): string
 {
-    $html = preg_replace('~<!--.*?-->|<(script|style|noscript|title|select|textarea|button|iframe|object)\b.*?</\1\s*>~is', '', $html);
+    $html = preg_replace('~<(script|style|noscript|title|select|textarea|button|iframe|object)\b.*?</\1\s*>~is', '', stripComments($html));
     $html = html_entity_decode(preg_replace('/<[^>]*>/', '', $html), ENT_QUOTES | ENT_HTML5, 'UTF-8');
     return squash($html);
 }
@@ -352,7 +369,8 @@ function readBook(string $dir): ?array
         if (!preg_match('~^[^/\\\\:]+\.html?$~i', $href) || strcasecmp($href, 'index.html') === 0) {
             continue;
         }
-        $found = isset($chapters[strtolower($href)]) || isset($missing[$href]) ? null : Source::find("$dir/$href");
+        $found = isset($chapters[strtolower($href)]) || isset($missing[$href]) ? null
+            : (Source::find("$dir/$href") ?? Source::find("$dir/ $href")); // Es gibt Dateinamen mit Leerzeichen am Anfang.
         if (isset($chapters[strtolower($href)])) {
             continue;
         }
@@ -363,7 +381,9 @@ function readBook(string $dir): ?array
         }
     }
     $titlepage = Source::find("$dir/titlepage.html");
-    if ((!$chapters && !$missing) || (!isset($meta['title']) && !isset($meta['author']) && !$titlepage)) {
+    $noMeta = !isset($meta['title']) && !isset($meta['author']) && !isset($meta['booktitle']) && !$titlepage;
+    // Autoren- und Infoseiten der Sammlung haben auch ein index.html mit Verweisen.
+    if ((!$chapters && !$missing) || ($noMeta && (!str_contains($html, 'Inhaltsverzeichnis') || preg_match('~/(autoren|info)/[^/]+$~i', $dir)))) {
         return null;
     }
     // Titelseite gehört an den Anfang, auch wenn sie im Verzeichnis fehlt.
@@ -378,6 +398,16 @@ function readBook(string $dir): ?array
         $xp = new DOMXPath(parseHtml(readText($titlepage)));
         $title = $title ?: cleanLine($xp->evaluate('string(//*[@class="title"][1])'));
         $author = $author ?: tidyAuthor($xp->evaluate('string(//*[@class="author"][1])'));
+    }
+    $title = $title ?: ($meta['booktitle'][0] ?? null);
+    if (!$title) {
+        // Letzte Möglichkeit: Titel oder erste große Überschrift auf der nach dem Ordner benannten Seite, sonst im ersten Kapitel.
+        $first = Source::find("$dir/" . basename($dir) . '.html') ?? ($chapters ? "$dir/" . reset($chapters)['file'] : null);
+        if ($first !== null) {
+            $ignore = [];
+            $xp = new DOMXPath(parseHtml(extractBody(readText($first), $ignore, '')));
+            $title = cleanLine($xp->evaluate('string((//*[@class="title"]|//h2)[1])'));
+        }
     }
     $slug = '';
     if (preg_match('~"([^"]*autoren/namen/([\w-]+)\.html)"~i', $html, $m)) {
@@ -631,6 +661,7 @@ class ChapterConverter
             if (self::hasBlock($e) || !$this->isVerse($e)) {
                 continue;
             }
+            $original = $e->cloneNode(true);
             $lines = $this->splitAtBreaks($e);
             while ($lines && $this->isBlank(end($lines))) {
                 array_pop($lines);
@@ -639,6 +670,8 @@ class ChapterConverter
                 array_shift($lines);
             }
             if (count($lines) < 2) {
+                // Das Teilen hat den Inhalt schon herausgelöst, also den Absatz wiederherstellen.
+                $e->parentNode->replaceChild($original, $e);
                 continue;
             }
             $out = $this->el($e->tagName === 'td' ? 'td' : 'div');
@@ -680,7 +713,7 @@ class ChapterConverter
             if (cleanLine($n->textContent) !== '') {
                 return false;
             }
-            if ($n instanceof DOMElement && ($n->tagName === 'img' || $n->hasAttribute('id') || $n->getElementsByTagName('*')->length)) {
+            if ($n instanceof DOMElement && ($n->tagName === 'img' || $n->hasAttribute('id') || $n->hasAttribute('title') || $n->getElementsByTagName('*')->length)) {
                 return false;
             }
         }
@@ -1280,6 +1313,53 @@ function makeCover(string $author, string $title): ?string
     return ob_get_clean();
 }
 
+/**
+ * HTML-Dateien mit eigenem Text, die in keinem Verzeichnis stehen. Kopien der Titelseite und
+ * anderer Kapitel sind in der Sammlung normal und fallen weg.
+ *
+ * @param array<string, true> $bodies Texte der verzeichneten Kapitel
+ * @return array<array{file: string, label: string, front: bool}>
+ */
+function unlistedPages(array $book, array $bodies): array
+{
+    $listed = array_map(fn ($c) => strtolower($c['file']), $book['chapters']);
+    $hasTitle = in_array('titlepage.html', array_map(trim(...), $listed), true);
+    $pages = [];
+    foreach (Source::list($book['dir']) as $name) {
+        if (!preg_match('/\.html$/i', $name) || strcasecmp($name, 'index.html') === 0 || str_contains($name, '_-_') || in_array(strtolower($name), $listed, true)) {
+            continue;
+        }
+        $page = readText("{$book['dir']}/$name");
+        $ignore = [];
+        $text = plainText(extractBody($page, $ignore, $name));
+        if ($text === '' || isset($bodies[$text])) {
+            continue;
+        }
+        $bodies[$text] = true;
+        // Die Seite mit dem Namen des Ordners ist der Einstieg ins Buch, also seine Titelseite.
+        $next = preg_match('~href="([^"]+)">weiter~i', $page, $m) ? strtolower($m[1]) : '';
+        $front = (!$hasTitle || $next === 'titlepage.html') && strcasecmp($name, basename($book['dir']) . '.html') === 0;
+        $pages[strtolower($name)] = ['file' => $name, 'label' => $front ? 'Titelseite' : (readMeta($page)['title'][0] ?? ''), 'front' => $front, 'next' => $next];
+    }
+    // Zusammengehörige Seiten in Lesereihenfolge: Wer auf eine andere „weiter" zeigt, steht vor ihr.
+    $sorted = [];
+    $visit = function (string $key) use (&$visit, &$sorted, &$pages): void {
+        $p = $pages[$key];
+        unset($pages[$key]);
+        foreach ($pages as $k => $other) {
+            if ($other['next'] === $key && isset($pages[$k])) {
+                $visit($k);
+            }
+        }
+        unset($p['next']);
+        $sorted[] = $p;
+    };
+    while ($pages) {
+        $visit(array_key_first($pages));
+    }
+    return $sorted;
+}
+
 // ---------------------------------------------------------------- EPUB schreiben
 
 /**
@@ -1295,37 +1375,39 @@ function convertBook(array $book, string $target, string $signature): array
     $byName = [];
     $cover = null;
     $bodies = [];
-
-    foreach ($book['chapters'] as $i => $info) {
+    $load = function (array $info) use ($book, &$warnings, $images): array {
         $page = readText("{$book['dir']}/{$info['file']}");
         $source = extractBody($page, $warnings, $info['file']);
         // Projekt Gutenberg unterscheidet Prosa-, Gedicht- und Dramenseiten nur über das Stylesheet.
         $style = preg_match('~css/(poem|drama)\.css~i', $page, $m) ? strtolower($m[1]) : 'prosa';
         $conv = new ChapterConverter($source, $images->add(...), $style);
-        $isTitle = strcasecmp($info['file'], 'titlepage.html') === 0;
+        $isTitle = !empty($info['front']) || strcasecmp(trim($info['file']), 'titlepage.html') === 0;
+        return $info + ['conv' => $conv, 'source' => plainText($source), 'isTitle' => $isTitle, 'headings' => $isTitle ? [] : $conv->headings()];
+    };
+
+    foreach ($book['chapters'] as $i => $info) {
+        $chapters[] = $load($info);
         if ($i === 0) {
-            $cover = $images->findCover($isTitle);
+            $cover = $images->findCover($chapters[0]['isTitle']);
         }
-        $chapters[] = $info + ['conv' => $conv, 'source' => plainText($source), 'isTitle' => $isTitle,
-            'path' => sprintf('text/%04d.xhtml', $i + 1), 'headings' => $isTitle ? [] : $conv->headings()];
         $bodies[$chapters[$i]['source']] = true;
-        $byName[strtolower(pathinfo($info['file'], PATHINFO_FILENAME))] = $i;
-        if ($chapters[$i]['source'] === '' && !$conv->body->getElementsByTagName('img')->length) {
+        if ($chapters[$i]['source'] === '' && !$chapters[$i]['conv']->body->getElementsByTagName('img')->length) {
             $warnings[] = "{$info['file']}: Kapitel ist leer";
         }
     }
 
-    // HTML-Dateien, die in keinem Verzeichnis stehen. Kopien der Titelseite sind normal.
-    foreach (Source::list($book['dir']) as $name) {
-        $file = "{$book['dir']}/$name";
-        if (!preg_match('/\.html$/i', $name) || strcasecmp($name, 'index.html') === 0 || str_contains($name, '_-_') || isset($byName[strtolower(pathinfo($name, PATHINFO_FILENAME))])) {
-            continue;
+    foreach (unlistedPages($book, $bodies) as $info) {
+        if ($info['front']) {
+            array_unshift($chapters, $load($info));
+            $cover ??= $images->findCover(true);
+        } else {
+            $chapters[] = $load($info);
         }
-        $ignore = [];
-        $text = plainText(extractBody(readText($file), $ignore, $name));
-        if ($text !== '' && !isset($bodies[$text])) {
-            $warnings[] = "$name steht nicht im Inhaltsverzeichnis und fehlt im EPUB";
-        }
+        $warnings[] = "{$info['file']} steht nicht im Inhaltsverzeichnis, wurde " . ($info['front'] ? 'als Titelseite' : 'am Ende') . ' eingefügt';
+    }
+    foreach ($chapters as $i => $ch) {
+        $chapters[$i]['path'] = sprintf('text/%04d.xhtml', $i + 1);
+        $byName[strtolower(pathinfo(trim($ch['file']), PATHINFO_FILENAME))] = $i;
     }
 
     $files = [];
@@ -1548,7 +1630,7 @@ function compareText(string $expected, string $xhtml): ?string
                 $out .= $c->data;
             } elseif ($c instanceof DOMElement) {
                 $class = $c->getAttribute('class');
-                if ($class === 'pageref' && $c->tagName === 'span') {
+                if ($class === 'pageref' && $c->hasAttribute('title')) {
                     $out .= $c->getAttribute('title');
                 } elseif (str_starts_with($class, 'noteref ')) {
                     $out .= $class === 'noteref footnote' ? $walk($notes[$c->getAttribute('id')]->lastChild) : '';

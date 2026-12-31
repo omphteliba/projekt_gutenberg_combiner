@@ -156,6 +156,20 @@ try {
     check('Windows-1252', str_contains(entry($a, 'text/0003.xhtml'), 'Größe „alt“'));
     $log = file_get_contents("$tmp/out/protokoll.txt");
     check('Protokoll nennt Bild und unverlinkte Datei', str_contains($log, 'b/fehlt.gif') && str_contains($log, 'extra.html'), $log);
+    check('unverlinkte Datei steht am Ende im Buch', str_contains(entry($a, 'text/0004.xhtml'), 'Nicht verlinkt'));
+
+    echo "Lücken in der Sammlung\n";
+    check('Kommentare', stripComments('a<!--x-->b<!--A HREF="y">c</a> d<!-- z -->e') === 'abc</a> de', stripComments('a<!--x-->b<!--A HREF="y">c</a> d<!-- z -->e'));
+    $conv = new ChapterConverter('<p class="vers"><i>Pupillarische Sicherheit<br/> </i></p>', fn () => null);
+    check('Vers mit nur einer Zeile bleibt erhalten', cleanLine($conv->body->textContent) === 'Pupillarische Sicherheit');
+    makeBook("$tmp/luecke/muster/bummel", ['k.html' => page('<h3>Achtes Kapitel</h3><p>x</p>')], '', '');
+    file_put_contents("$tmp/luecke/muster/bummel/index.html", '<h3>Inhaltsverzeichnis</h3><a href="k.html">Achtes</a>');
+    file_put_contents("$tmp/luecke/muster/bummel/bummel.html", page('<h2 class="title">Bummel</h2>'));
+    makeBook("$tmp/luecke/info/texte", ['k.html' => page('<p>x</p>')], '', '');
+    $stats = convertCollection("$tmp/luecke", "$tmp/lueckeout");
+    $c = "$tmp/lueckeout/Unbekannt/Unbekannt - Bummel.epub";
+    check('Buch ohne Metadaten wird erkannt, Infoseite nicht', $stats['ok'] === 1 && is_file($c), $stats);
+    check('Einstiegsseite wird Titelseite', str_contains(entry($c, 'text/0001.xhtml'), 'Bummel') && str_contains(entry($c, 'text/0002.xhtml'), 'Achtes'));
     check('Autorensortierung', str_contains(entry($a, 'content.opf'), '>Muster, Erika<'));
 
     $stats = convertCollection("$tmp/in", "$tmp/out");
@@ -264,9 +278,12 @@ try {
     });
     check('Quelle kommt zurück: kein Buch verloren', $stats === ['ok' => 2, 'skipped' => 3, 'warned' => 0, 'failed' => 0], $stats);
 
-    echo "Beispielbücher\n";
-    $stats = convertCollection(__DIR__ . '/../gutenberg', "$tmp/samples");
-    check('fünf Bücher ohne Warnung', $stats === ['ok' => 5, 'skipped' => 0, 'warned' => 0, 'failed' => 0], file_get_contents("$tmp/samples/protokoll.txt"));
+    // Echte Bücher liegen nicht im Repo. Wer welche in gutenberg/ ablegt, prüft sie hier mit.
+    if (is_dir(__DIR__ . '/../gutenberg')) {
+        echo "Eigene Beispielbücher\n";
+        $stats = convertCollection(__DIR__ . '/../gutenberg', "$tmp/samples");
+        check('alle ohne Warnung', $stats['ok'] > 0 && $stats['warned'] + $stats['failed'] === 0, file_get_contents("$tmp/samples/protokoll.txt"));
+    }
 
     check('Autor: Beiname bleibt', authorSort('Abraham a Sancta Clara', 'abraham') === 'Abraham a Sancta Clara');
     check('Autor: von', authorSort('Johann Wolfgang von Goethe', 'goethe') === 'Goethe, Johann Wolfgang von');

@@ -54,7 +54,8 @@ Die Quelle schreibt manche Autoren uneinheitlich („F. M. Dostojewskij“, „F
 
 - `TEXTABWEICHUNG`: Text im EPUB weicht von der Quelle ab, bitte prüfen.
 - `Navigationsleiste nicht erkannt`: Das Kapitel ist anders aufgebaut, möglicherweise steht etwas Navigation im Text.
-- `Kapitel fehlt`, `Bild fehlt`, `steht nicht im Inhaltsverzeichnis`: Lücken in der Sammlung selbst.
+- `Kapitel fehlt`, `Bild fehlt`, `Kapitel ist leer`: Lücken in der Sammlung selbst.
+- `steht nicht im Inhaltsverzeichnis`: Die Seite hat eigenen Text und wurde als Titelseite oder am Ende eingefügt.
 - `AUTOR`: Der Autorenname wurde vereinheitlicht oder ergänzt, mit alter und neuer Schreibweise.
 - `KEIN BUCH`: Ordner mit `index.html`, der übersprungen wurde.
 
