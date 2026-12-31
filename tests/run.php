@@ -181,6 +181,23 @@ try {
     convertCollection("$tmp/in", "$tmp/out");
     check('fremde Datei bleibt unangetastet', file_get_contents($a) === 'fremde Datei');
 
+    makeBook("$tmp/leer/muster/x", ['a.html' => page('<h3>A</h3><p>x</p>'), 'b.html' => page('<p><a id="page8"></a></p>')], 'Leer');
+    $stats = convertCollection("$tmp/leer", "$tmp/leerout");
+    $c = "$tmp/leerout/Erika Muster/Erika Muster - Leer.epub";
+    check('leere Seite bekommt einen Hinweis', str_contains(entry($c, 'text/0002.xhtml'), 'in der Sammlung leer') && !str_contains(entry($c, 'text/0001.xhtml'), 'Sammlung leer')
+        && !str_contains(file_get_contents("$tmp/leerout/protokoll.txt"), 'TEXTABWEICHUNG'), $stats);
+
+    echo "Falsche Bildverweise\n";
+    $gif = base64_decode('R0lGODlhAQABAAAAACwAAAAAAQABAAACAkQBADs=');
+    makeBook("$tmp/bild/muster/x", ['k.html' => page('<p><img src="bilder/0045.jpg"><img src="bilder/finis89.gif"><img src="../weg/bilder/s7.gif"><img src="bilder/s12.gif"></p><p>x</p>')], 'Bilder');
+    mkdir("$tmp/bild/muster/x/bilder");
+    foreach (['0045.gif', 'finis089.gif', 's7.gif', 's12a.gif', 's12b.gif'] as $name) {
+        file_put_contents("$tmp/bild/muster/x/bilder/$name", $gif);
+    }
+    convertCollection("$tmp/bild", "$tmp/bildout");
+    $k = entry("$tmp/bildout/Erika Muster/Erika Muster - Bilder.epub", 'text/0001.xhtml');
+    check('Endung, Nullen und Ordner werden aufgelöst, Unklares nicht', substr_count($k, '<img') === 3 && substr_count($k, 'Bild fehlt') === 1, $k);
+
     echo "Autorennamen\n";
     foreach ([
         ['F. M. Dostojewskij', 'Fjodor Michailowitsch Dostojewski'], ['Dostojewski', 'Fjodor Michailowitsch Dostojewski'],

@@ -706,6 +706,14 @@ class ChapterConverter
         return false;
     }
 
+    /** Hinweis des Konverters. Die Klasse nimmt ihn vom Textvergleich mit der Quelle aus. */
+    public function addNotice(string $text): void
+    {
+        $p = $this->el('p', 'missing-image');
+        $p->appendChild($this->doc->createTextNode($text));
+        $this->body->appendChild($p);
+    }
+
     /** @param DOMNode[] $nodes */
     private function isBlank(array $nodes): bool
     {
@@ -1155,6 +1163,11 @@ class ImageStore
     {
         $file = str_replace('\\', '/', rawurldecode(preg_replace('/[?#].*$/s', '', trim($src))));
         $real = $file === '' || preg_match('~^([a-z]+:|/)~i', $file) ? null : Source::find(normalizePath("$this->dir/$file"));
+        if ($real === null && ($real = $this->similar($file)) !== null) {
+            if (!isset($this->images[$real])) {
+                $this->warnings[] = "Bild $src gibt es nicht, stattdessen verwendet: " . basename($real);
+            }
+        }
         if ($real === null || Source::isDir($real)) {
             $this->warnings[] = "Bild fehlt: $src";
             return null;
@@ -1179,6 +1192,29 @@ class ImageStore
         $this->images[$real] = ['path' => $path, 'mime' => $mime, 'data' => $data,
             'size' => [$info[0], $info[1]], 'name' => basename($real)];
         return $path;
+    }
+
+    /**
+     * Falsch geschriebene Bildverweise der Sammlung: gleicher Name mit anderer Endung, mit anderer
+     * Anzahl führender Nullen oder im Bilderordner des Buchs statt in einem anderen Buch.
+     */
+    private function similar(string $file): ?string
+    {
+        if ($file === '' || preg_match('~^([a-z]+:|/)~i', $file)) {
+            return null;
+        }
+        $key = fn (string $name): string => preg_replace('/(?<!\d)0+(?=\d)/', '', mb_strtolower(pathinfo($name, PATHINFO_FILENAME)));
+        foreach (array_unique([dirname(normalizePath("$this->dir/$file")), "$this->dir/bilder"]) as $dir) {
+            $dir = Source::find($dir);
+            if ($dir === null || !Source::isDir($dir)) {
+                continue;
+            }
+            $hits = array_filter(Source::list($dir), fn ($n) => preg_match('/\.(gif|jpe?g|png|webp)$/i', $n) && $key($n) === $key(basename($file)));
+            if (count($hits) === 1) {
+                return "$dir/" . reset($hits);
+            }
+        }
+        return null;
     }
 
     /**
@@ -1393,6 +1429,7 @@ function convertBook(array $book, string $target, string $signature): array
         $bodies[$chapters[$i]['source']] = true;
         if ($chapters[$i]['source'] === '' && !$chapters[$i]['conv']->body->getElementsByTagName('img')->length) {
             $warnings[] = "{$info['file']}: Kapitel ist leer";
+            $chapters[$i]['conv']->addNotice('[Diese Seite ist in der Sammlung leer.]');
         }
     }
 
