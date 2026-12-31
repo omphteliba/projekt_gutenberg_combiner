@@ -63,7 +63,3 @@ Die Quelle schreibt manche Autoren uneinheitlich („F. M. Dostojewskij“, „F
 ```sh
 php tests/run.php
 ```
-
-## Ältere Skripte
-
-`combine2HTML.php` und `combine2epub.php` sind die ersten Versuche. Sie verlieren Text nach einem `<hr>` im Kapitel und sind durch `gutenberg2epub.php` ersetzt.
