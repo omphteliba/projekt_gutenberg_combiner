@@ -38,6 +38,7 @@ php gutenberg2epub.php "\\NAS\freigabe\gutenberg" "D:\Buecher\Gutenberg"
 - Übernimmt den gesamten Text zwischen den Navigationsleisten und vergleicht ihn danach Zeichen für Zeichen mit dem fertigen EPUB.
 - Baut ein gegliedertes Inhaltsverzeichnis aus den Überschriften.
 - Macht aus Fußnoten und Tooltip-Übersetzungen antippbare Anmerkungen am Kapitelende.
+- Setzt Verse zeilenweise mit hängendem Einzug und Dramen mit abgesetzten Sprechern.
 - Blendet die Seitenzahlen der Druckausgabe aus, die sonst mitten im Satz stünden.
 - Übernimmt Bilder. Ein echtes Titelbild wird zum Cover; ohne (oder nur mit Verlagslogo) wird ein Cover mit Autor und Titel erzeugt. Dafür braucht PHP die Erweiterung `gd`.
 - Vereinheitlicht die Schreibweise der Autorennamen (siehe unten).

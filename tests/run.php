@@ -91,6 +91,7 @@ try {
         'pre' => "<pre>a\n  b<p>c</p></pre>",
         'IDs' => '<a name="1 a">a</a><p id="1 a">b</p><a id="y" name="z">c</a>',
         'Text ohne Absatz' => 'lose <i>Worte</i><h3>A</h3><a name="_x"></a>noch <b>mehr</b><p>x</p>Ende',
+        'Verse' => '<p class="vers">a <i>b<br/>c<a name="z"></a></i><span class="footnote">n<br/>m</span><br/><br/>d</p><table class="poem"><tr><td>e<br/>f</td></tr></table>',
         'Seitenzahl' => '<p>Hallen <a name="page010"></a><a class="pageref">10</a> gegangen</p>',
         'leer' => '<p> </p><ul></ul><table></table>',
     ];
@@ -115,6 +116,15 @@ try {
     $conv = new ChapterConverter('<h2>Erster Teil</h2><h3>I<span class="footnote">n</span></h3><h3>Die Ankunft</h3><p>x</p><h3>II</h3>', fn () => null);
     $conv = new ChapterConverter('lose <i>Worte</i><p>x</p>', fn () => null);
     check('loser Text bekommt einen Absatz', $conv->body->firstChild->tagName === 'p' && $conv->body->firstChild->textContent === 'lose Worte');
+    $conv = new ChapterConverter('<h2>Erster Teil</h2><h3>I<span class="footnote">n</span></h3><h3>Die Ankunft</h3><p>x</p><h3>II</h3>', fn () => null);
+    $lines = function (string $html, string $style = 'prosa'): array {
+        $conv = new ChapterConverter($html, fn () => null, $style);
+        return array_map(fn ($n) => cleanLine($n->textContent), iterator_to_array((new DOMXPath($conv->doc))->query('//*[@class="zeile"]'), false));
+    };
+    check('Verse: jede Zeile ein Block', $lines('<p class="vers">Kühn hab ich,<br/> Sind es <i>Blätter<br/>auch</i> nur</p>') === ['Kühn hab ich,', 'Sind es Blätter', 'auch nur']);
+    check('Gedichttabelle', $lines('<table class="poem"><tr><td>a<br/>b</td></tr></table>') === ['a', 'b']);
+    check('Prosa und Zentriertes bleiben unberührt', $lines('<p>a<br/>b</p><p class="center">c<br/>d</p>') === []);
+    check('Drama: Absatz ohne Klasse ist Vers', $lines('<p>FAUST: a<br/>b</p><p class="center">c<br/>d</p>', 'drama') === ['FAUST: a', 'b']);
     $conv = new ChapterConverter('<h2>Erster Teil</h2><h3>I<span class="footnote">n</span></h3><h3>Die Ankunft</h3><p>x</p><h3>II</h3>', fn () => null);
     check('Überschriften', array_map(fn ($h) => $h['level'] . $h['text'], $conv->headings()) === ['2Erster Teil', '3I – Die Ankunft', '3II']);
 

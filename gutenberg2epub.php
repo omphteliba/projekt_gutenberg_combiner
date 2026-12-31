@@ -11,7 +11,7 @@ declare(strict_types=1);
  */
 
 // Erhöhen, wenn sich die Ausgabe ändert: Vorhandene EPUBs werden dann neu erzeugt.
-const G2E_VERSION = '4';
+const G2E_VERSION = '5';
 const XHTML_NS = 'http://www.w3.org/1999/xhtml';
 const EPUB_NS = 'http://www.idpf.org/2007/ops';
 
@@ -27,7 +27,7 @@ h1, h2, h3, h4, h5, h6 { text-align: center; margin: 1.5em 0 1em; line-height: 1
 p { margin: 0 0 .6em; text-align: justify; }
 p.leer { margin: 0; line-height: .6; }
 img { max-width: 100%; height: auto; }
-hr { width: 30%; margin: 1.2em auto; border: 0; border-top: 1px solid; }
+hr { width: 30%; margin: 1.2em 35%; border: 0; border-top: 1px solid; }
 blockquote { margin: 1em 2em; }
 table { margin: 1em auto; border-collapse: collapse; }
 td, th { padding: .1em .4em; vertical-align: top; }
@@ -41,12 +41,14 @@ ul.toc, .toc ul { list-style: none; padding-left: 0; }
 .centersml, .small { font-size: .85em; }
 .centerbig, .big { font-size: 1.25em; }
 .vers, p.vers, .poem p, .poem td { text-align: left; }
-p.vers { margin: 1em 0 1em 2em; }
+.vers, p.vers { margin: 1em 0 1em 1em; }
+.verse { text-align: left; margin-top: .6em; margin-bottom: .6em; }
+.zeile { margin: 0 0 0 2em; text-indent: -2em; text-align: left; }
 .upper { text-transform: uppercase; }
 .smallcaps { font-variant: small-caps; }
 .spaced, .gesperrt, .wide { letter-spacing: .15em; }
 .tt { font-family: sans-serif; }
-hr.short { width: 20%; margin: 2em auto; }
+hr.short { width: 20%; margin: 2em 40%; }
 .pageref, .tooltip, .footnote, .true, .real, .prosa, .drama, .chapter { color: inherit; }
 .figure, .figcaption, .titlepage, .dedication, p.figure, p.figcaption, p.dedication { text-align: center; }
 .figcaption, .epigraph, .regie, .action, .stage, .abstract, .address, .date { font-style: italic; }
@@ -64,10 +66,10 @@ p.leftjust { text-indent: 0; }
 .dblmarg { margin-left: 10%; margin-right: 10%; }
 .box { margin: 1.5em 10%; padding: .8em; border: 1px solid; }
 .letter { margin: 1em 0 1em 1.5em; }
-.poem { margin-bottom: 1.5em; }
+.poem { margin-bottom: 1.5em; text-align: left; }
 .line, p.line, .vers p { margin: 0; text-align: left; }
 .stars, p.stars { text-align: center; font-size: 1.5em; letter-spacing: .3em; margin: .5em 0; }
-.star { width: 20%; }
+hr.star { width: 20%; margin: 1em 40%; }
 .speaker { font-weight: bold; }
 .scene, p.scene, .translator, p.translator { text-align: center; }
 .lektorat, .fract { font-size: .8em; }
@@ -77,6 +79,16 @@ p.leftjust { text-indent: 0; }
 .missing-image { font-style: italic; }
 a.noteref { font-size: .75em; vertical-align: super; line-height: 0; text-decoration: none; }
 aside.note { font-size: .9em; margin: .5em 0; }
+.style-drama p { margin-left: 2em; text-indent: -2em; text-align: left; }
+.style-drama .verse { margin-left: 2em; }
+.style-drama .zeile:first-child { text-indent: -4em; }
+.style-drama td .zeile:first-child { text-indent: -2em; }
+.style-drama p.center, .style-drama p.centerbig, .style-drama p.centersml, .style-drama p.left, .style-drama p.right, .style-drama p.leftjust, .style-drama p.leer,
+.style-drama p.scene, .style-drama p.signature, .style-drama p.date, .style-drama p.figure, .style-drama p.prosa, .style-drama aside p { margin-left: 0; text-indent: 0; }
+.style-drama p.center, .style-drama p.centerbig, .style-drama p.centersml, .style-drama p.scene, .style-drama p.figure { text-align: center; }
+.style-drama p.right, .style-drama p.signature, .style-drama p.date { text-align: right; }
+.style-drama p.leftmarg, .style-drama p.stage, .style-drama p.abstract { margin-left: 2em; text-indent: 0; }
+.style-drama .vers .zeile:first-child { text-indent: -2em; }
 CSS;
 
 class BookException extends RuntimeException
@@ -588,7 +600,7 @@ class ChapterConverter
     private array $notes = [];
 
     /** @param callable(string): ?string $image liefert zum src den Pfad im EPUB oder null */
-    public function __construct(string $html, private $image)
+    public function __construct(string $html, private $image, private string $style = 'prosa')
     {
         $this->doc = new DOMDocument('1.0', 'UTF-8');
         $this->body = $this->el('body');
@@ -601,6 +613,106 @@ class ChapterConverter
         for ($i = 0; $i < count($this->notes); $i++) {
             $this->body->appendChild($this->notes[$i]);
         }
+        if ($style !== 'prosa') {
+            $this->body->setAttribute('class', "style-$style");
+        }
+        $this->splitVerses();
+    }
+
+    /**
+     * Jede Verszeile wird ein eigener Block mit hängendem Einzug. Passt sie nicht auf den
+     * Bildschirm, ist die Fortsetzung eingerückt und nicht mit einem neuen Vers zu verwechseln.
+     */
+    private function splitVerses(): void
+    {
+        $xp = new DOMXPath($this->doc);
+        $query = '//*[(local-name()="p" or local-name()="td" or local-name()="div") and .//*[local-name()="br"]]';
+        foreach (iterator_to_array($xp->query($query), false) as $e) {
+            if (self::hasBlock($e) || !$this->isVerse($e)) {
+                continue;
+            }
+            $lines = $this->splitAtBreaks($e);
+            while ($lines && $this->isBlank(end($lines))) {
+                array_pop($lines);
+            }
+            while ($lines && $this->isBlank($lines[0])) {
+                array_shift($lines);
+            }
+            if (count($lines) < 2) {
+                continue;
+            }
+            $out = $this->el($e->tagName === 'td' ? 'td' : 'div');
+            foreach (iterator_to_array($e->attributes, false) as $attr) {
+                $out->setAttribute($attr->nodeName, $attr->nodeValue);
+            }
+            $out->setAttribute('class', trim($e->getAttribute('class') . ' verse'));
+            foreach ($lines as $nodes) {
+                $line = $this->el('div', 'zeile');
+                $line->append(...($this->isBlank($nodes) ? [$this->doc->createTextNode("\u{A0}")] : $nodes));
+                $out->append($line, "\n");
+            }
+            $e->parentNode->replaceChild($out, $e);
+        }
+    }
+
+    private function isVerse(DOMElement $e): bool
+    {
+        $verse = '/(^|\s)(vers|poem|line)(\s|$)/';
+        // In Dramen und auf Gedichtseiten sind auch Absätze ohne eigene Klasse Verse.
+        if ($this->style !== 'prosa' && $e->tagName !== 'div' && in_array($e->getAttribute('class'), ['', 'left', 'leftmarg'], true)) {
+            return true;
+        }
+        if (preg_match('/(^|\s)(center\w*|right|figure|figcaption|signatur|signature|date|address)(\s|$)/', $e->getAttribute('class'))) {
+            return false;
+        }
+        for ($n = $e; $n instanceof DOMElement && $n !== $this->body; $n = $n->parentNode) {
+            if (preg_match($verse, $n->getAttribute('class'))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @param DOMNode[] $nodes */
+    private function isBlank(array $nodes): bool
+    {
+        foreach ($nodes as $n) {
+            if (cleanLine($n->textContent) !== '') {
+                return false;
+            }
+            if ($n instanceof DOMElement && ($n->tagName === 'img' || $n->hasAttribute('id') || $n->getElementsByTagName('*')->length)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Teilt den Inhalt an den <br>. Reicht z. B. eine Kursivstelle über mehrere Zeilen, wird sie mitgeteilt.
+     *
+     * @return array<DOMNode[]>
+     */
+    private function splitAtBreaks(DOMElement $e): array
+    {
+        $lines = [[]];
+        foreach (iterator_to_array($e->childNodes, false) as $child) {
+            if ($child instanceof DOMElement && $child->tagName === 'br') {
+                $lines[] = [];
+            } elseif ($child instanceof DOMElement && $child->getElementsByTagName('br')->length) {
+                foreach ($this->splitAtBreaks($child) as $i => $part) {
+                    $copy = $child->cloneNode(false);
+                    if ($i > 0) {
+                        $copy->removeAttribute('id');
+                        $lines[] = [];
+                    }
+                    $copy->append(...$part);
+                    $lines[count($lines) - 1][] = $copy;
+                }
+            } else {
+                $lines[count($lines) - 1][] = $child;
+            }
+        }
+        return $lines;
     }
 
     /** Text, der in der Quelle in keinem Absatz steht, bekommt einen. */
@@ -1185,8 +1297,11 @@ function convertBook(array $book, string $target, string $signature): array
     $bodies = [];
 
     foreach ($book['chapters'] as $i => $info) {
-        $source = extractBody(readText("{$book['dir']}/{$info['file']}"), $warnings, $info['file']);
-        $conv = new ChapterConverter($source, $images->add(...));
+        $page = readText("{$book['dir']}/{$info['file']}");
+        $source = extractBody($page, $warnings, $info['file']);
+        // Projekt Gutenberg unterscheidet Prosa-, Gedicht- und Dramenseiten nur über das Stylesheet.
+        $style = preg_match('~css/(poem|drama)\.css~i', $page, $m) ? strtolower($m[1]) : 'prosa';
+        $conv = new ChapterConverter($source, $images->add(...), $style);
         $isTitle = strcasecmp($info['file'], 'titlepage.html') === 0;
         if ($i === 0) {
             $cover = $images->findCover($isTitle);
