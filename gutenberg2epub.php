@@ -11,7 +11,7 @@ declare(strict_types=1);
  */
 
 // Erhöhen, wenn sich die Ausgabe ändert: Vorhandene EPUBs werden dann neu erzeugt.
-const G2E_VERSION = '1';
+const G2E_VERSION = '4';
 const XHTML_NS = 'http://www.w3.org/1999/xhtml';
 const EPUB_NS = 'http://www.idpf.org/2007/ops';
 
@@ -44,7 +44,34 @@ ul.toc, .toc ul { list-style: none; padding-left: 0; }
 p.vers { margin: 1em 0 1em 2em; }
 .upper { text-transform: uppercase; }
 .smallcaps { font-variant: small-caps; }
-.spaced, .gesperrt { letter-spacing: .15em; }
+.spaced, .gesperrt, .wide { letter-spacing: .15em; }
+.tt { font-family: sans-serif; }
+hr.short { width: 20%; margin: 2em auto; }
+.pageref, .tooltip, .footnote, .true, .real, .prosa, .drama, .chapter { color: inherit; }
+.figure, .figcaption, .titlepage, .dedication, p.figure, p.figcaption, p.dedication { text-align: center; }
+.figcaption, .epigraph, .regie, .action, .stage, .abstract, .address, .date { font-style: italic; }
+.dedication { font-size: 1.15em; margin: 2em 15%; }
+.abstract { font-size: .9em; margin-left: 2em; margin-right: 2em; }
+p.date, p.address, p.epigraph, p.signatur, .signatur { text-align: right; }
+.signatur, .signature { margin-right: 1.5em; }
+.motto { margin: 1em 0 1em 30%; }
+.motto p { text-align: right; }
+p.initial:first-letter { font-size: 1.5em; }
+img.initial, img.left { float: left; margin: 0 .5em .3em 0; }
+img.right { float: right; margin: 0 0 .3em .5em; }
+.leftmarg, p.leftmarg { margin-left: 2em; }
+p.leftjust { text-indent: 0; }
+.dblmarg { margin-left: 10%; margin-right: 10%; }
+.box { margin: 1.5em 10%; padding: .8em; border: 1px solid; }
+.letter { margin: 1em 0 1em 1.5em; }
+.poem { margin-bottom: 1.5em; }
+.line, p.line, .vers p { margin: 0; text-align: left; }
+.stars, p.stars { text-align: center; font-size: 1.5em; letter-spacing: .3em; margin: .5em 0; }
+.star { width: 20%; }
+.speaker { font-weight: bold; }
+.scene, p.scene, .translator, p.translator { text-align: center; }
+.lektorat, .fract { font-size: .8em; }
+.hidden, .hide, .online, .impressum { display: none; }
 .g-i { font-style: italic; }
 .g-b { font-weight: bold; }
 .missing-image { font-style: italic; }
@@ -56,15 +83,134 @@ class BookException extends RuntimeException
 {
 }
 
+/** Die Quelle ist dauerhaft weg (z. B. NAS aus): Der ganze Lauf endet, nicht nur ein Buch. */
+class SourceGoneException extends RuntimeException
+{
+}
+
+// ---------------------------------------------------------------- Zugriff auf die Quelle
+
+/**
+ * Alle Lesezugriffe auf die Sammlung. Sie liegt oft auf einem Netzlaufwerk, deshalb gilt:
+ * Ein Zugriffsfehler ist nie dasselbe wie „Datei gibt es nicht". Kurze Aussetzer werden
+ * wiederholt, bei längeren wird gewartet, bis die Quelle wieder da ist.
+ */
+class Source
+{
+    public static string $root = '';
+    /** So lange wird auf eine verschwundene Quelle gewartet (Sekunden). */
+    public static int $maxWait = 1800;
+    /** @var ?callable(string): void */
+    public static $say = null;
+
+    /** @param callable(): mixed $read liefert false bei einem Fehler */
+    public static function attempt(callable $read, string $what): mixed
+    {
+        for ($try = 0; $try < 4; $try++) {
+            if ($try > 0) {
+                self::waitUntilOnline();
+                sleep($try);
+            }
+            error_clear_last();
+            $result = @$read();
+            // Bricht die Verbindung mitten in der Datei ab, liefert PHP den Anfang und nur einen Hinweis.
+            if ($result !== false && error_get_last() === null) {
+                return $result;
+            }
+        }
+        self::waitUntilOnline();
+        throw new BookException("Nicht lesbar: $what");
+    }
+
+    public static function read(string $path): string
+    {
+        return self::attempt(fn () => file_get_contents($path), $path);
+    }
+
+    /** @return string[] */
+    public static function list(string $dir): array
+    {
+        return array_values(array_diff(self::attempt(fn () => scandir($dir), $dir), ['.', '..']));
+    }
+
+    /** Wie is_dir(), aber ein Netzwerkfehler gilt nicht als „kein Ordner". $path muss existieren. */
+    public static function isDir(string $path): bool
+    {
+        return is_dir($path) || (self::attempt(fn () => stat($path), $path)['mode'] & 0170000) === 0040000;
+    }
+
+    /**
+     * Tatsächlicher Pfad (Groß-/Kleinschreibung egal) oder null. null heißt sicher „gibt es
+     * nicht": Das wird über das Verzeichnis geprüft, nicht über einen gescheiterten Zugriff.
+     */
+    public static function find(string $path): ?string
+    {
+        if (file_exists($path)) {
+            return $path;
+        }
+        $parent = dirname($path);
+        if (self::$root === '' || !str_starts_with("$parent/", self::$root . '/')) {
+            return null;
+        }
+        $parent = $parent === self::$root ? $parent : self::find($parent);
+        if ($parent === null || !self::isDir($parent)) {
+            return null;
+        }
+        $name = mb_strtolower(basename($path));
+        foreach (self::list($parent) as $entry) {
+            if (mb_strtolower($entry) === $name) {
+                return "$parent/$entry";
+            }
+        }
+        return null;
+    }
+
+    private static function waitUntilOnline(): void
+    {
+        if (self::$root === '') {
+            return;
+        }
+        $since = time();
+        $told = false;
+        while (true) {
+            clearstatcache(true);
+            if (@scandir(self::$root) !== false) {
+                if ($told && self::$say) {
+                    (self::$say)('    Quelle ist wieder da, es geht weiter.');
+                }
+                return;
+            }
+            if (time() - $since >= self::$maxWait) {
+                throw new SourceGoneException('Quelle nicht mehr erreichbar: ' . self::$root);
+            }
+            if (!$told && self::$say) {
+                (self::$say)('    Quelle nicht erreichbar, warte ' . date('(H:i)') . ' …');
+                $told = true;
+            }
+            sleep(min(10, max(1, self::$maxWait)));
+        }
+    }
+}
+
+function normalizePath(string $path): string
+{
+    $out = [];
+    foreach (explode('/', $path) as $i => $part) {
+        if ($part === '..' && $out && end($out) !== '..' && end($out) !== '') {
+            array_pop($out);
+        } elseif ($part !== '.' && ($part !== '' || $i < 2)) {
+            $out[] = $part;
+        }
+    }
+    return implode('/', $out);
+}
+
 // ---------------------------------------------------------------- Einlesen
 
 /** Liest eine Datei als sauberes UTF-8, auch wenn sie in Windows-1252 vorliegt. */
 function readText(string $path): string
 {
-    $s = @file_get_contents($path);
-    if ($s === false) {
-        throw new BookException("Datei nicht lesbar: $path");
-    }
+    $s = Source::read($path);
     if (str_starts_with($s, "\xEF\xBB\xBF")) {
         $s = substr($s, 3);
     }
@@ -143,6 +289,13 @@ function extractBody(string $html, array &$warnings, string $file): string
         return substr($html, $start, max(0, $end - $start));
     }
 
+    // Bücher aus einem einzigen Kapitel haben keine Leisten, dort beginnt der Text nach dem Autorenlink.
+    if (preg_match('~<a style="float: right;" href="[^"]*autoren/namen/[^"]*">[^<]*</a>\s*<br\s*/?>~i', $html, $m, PREG_OFFSET_CAPTURE)
+        && $m[0][1] < $bottom) {
+        $start = $m[0][1] + strlen($m[0][0]);
+        return substr($html, $start, $bottom - $start);
+    }
+
     $warnings[] = "$file: Navigationsleiste nicht erkannt, bitte Anfang und Ende des Kapitels prüfen";
     $dom = parseHtml(preg_match('/<body\b[^>]*>(.*)/is', substr($html, 0, $bottom), $b) ? $b[1] : $html);
     $nav = (new DOMXPath($dom))->query('//div[starts-with(@class,"navi") or starts-with(@class,"bottomnavi") or @class="dropdown"]');
@@ -176,7 +329,7 @@ function squash(string $s): string
 /** Liest Metadaten und Kapitelliste. null = Ordner ist kein Buch (z. B. Autorenverzeichnis). */
 function readBook(string $dir): ?array
 {
-    $html = readText("$dir/index.html");
+    $html = readIndex($dir);
     $meta = readMeta($html);
     $dom = parseHtml(preg_match('/<body\b[^>]*>(.*)/is', $html, $b) ? $b[1] : $html);
 
@@ -187,39 +340,216 @@ function readBook(string $dir): ?array
         if (!preg_match('~^[^/\\\\:]+\.html?$~i', $href) || strcasecmp($href, 'index.html') === 0) {
             continue;
         }
-        if (!is_file("$dir/$href")) {
+        $found = isset($chapters[strtolower($href)]) || isset($missing[$href]) ? null : Source::find("$dir/$href");
+        if (isset($chapters[strtolower($href)])) {
+            continue;
+        }
+        if ($found === null) {
             $missing[$href] = true;
-        } elseif (!isset($chapters[strtolower($href)])) {
-            $chapters[strtolower($href)] = ['file' => $href, 'label' => cleanLine($a->textContent)];
+        } else {
+            $chapters[strtolower($href)] = ['file' => basename($found), 'label' => cleanLine($a->textContent)];
         }
     }
-    if ((!$chapters && !$missing) || (!isset($meta['title']) && !isset($meta['author']) && !is_file("$dir/titlepage.html"))) {
+    $titlepage = Source::find("$dir/titlepage.html");
+    if ((!$chapters && !$missing) || (!isset($meta['title']) && !isset($meta['author']) && !$titlepage)) {
         return null;
     }
     // Titelseite gehört an den Anfang, auch wenn sie im Verzeichnis fehlt.
-    if (is_file("$dir/titlepage.html")) {
-        $title = ['titlepage.html' => $chapters['titlepage.html'] ?? ['file' => 'titlepage.html', 'label' => 'Titelseite']];
+    if ($titlepage) {
+        $title = ['titlepage.html' => $chapters['titlepage.html'] ?? ['file' => basename($titlepage), 'label' => 'Titelseite']];
         $chapters = $title + $chapters;
     }
 
     $title = $meta['title'][0] ?? null;
-    $author = $meta['author'][0] ?? null;
+    $author = tidyAuthor($meta['author'][0] ?? '');
     if ((!$title || !$author) && isset($chapters['titlepage.html'])) {
-        $xp = new DOMXPath(parseHtml(readText("$dir/titlepage.html")));
+        $xp = new DOMXPath(parseHtml(readText($titlepage)));
         $title = $title ?: cleanLine($xp->evaluate('string(//*[@class="title"][1])'));
-        $author = $author ?: cleanLine($xp->evaluate('string(//*[@class="author"][1])'));
+        $author = $author ?: tidyAuthor($xp->evaluate('string(//*[@class="author"][1])'));
     }
-    $slug = preg_match('~autoren/namen/([\w-]+)\.html~i', $html, $m) ? $m[1] : '';
+    $slug = '';
+    if (preg_match('~"([^"]*autoren/namen/([\w-]+)\.html)"~i', $html, $m)) {
+        $slug = $m[2];
+        $page = authorPageName(normalizePath("$dir/$m[1]"));
+        if ($page !== '') {
+            $author = !$author ? $page : (samePerson($author, $page) ? commonName(authorVariants(dirname($dir)), $page) : $author);
+        }
+    }
     return [
         'dir' => $dir,
         'title' => $title ?: basename($dir),
         'author' => $author ?: 'Unbekannt',
+        'authorInSource' => $meta['author'][0] ?? '',
         'authorSort' => authorSort($author ?: '', $slug),
         'lang' => preg_match('/<html\b[^>]*\blang\s*=\s*"([a-z]{2,3}(?:-[a-z0-9]+)*)"/i', $html, $m) ? $m[1] : 'de',
         'meta' => $meta,
         'chapters' => array_values($chapters),
         'missing' => array_keys($missing),
     ];
+}
+
+/** Einheitlicher Name von der Autorenseite der Sammlung, '' wenn es keinen eindeutigen gibt. */
+function authorPageName(string $path): string
+{
+    static $cache = [];
+    if (!isset($cache[$path])) {
+        $file = Source::find($path);
+        if ($file === null && Source::$root !== '') {
+            Source::list(Source::$root); // Erst sicherstellen, dass die Quelle erreichbar ist.
+            $file = Source::find($path);
+        }
+        $names = [];
+        if ($file !== null) {
+            preg_match_all('~<h2 class="name">(.*?)</h2>~s', readText($file), $names);
+            $names = $names[1];
+        }
+        $cache[$path] = count($names) === 1
+            ? cleanAuthor(cleanLine(html_entity_decode(strip_tags($names[0]), ENT_QUOTES | ENT_HTML5, 'UTF-8')))
+            : '';
+    }
+    return $cache[$path];
+}
+
+/** index.html eines Buchs. Gemerkt wird jeweils ein Autorenordner, damit keine Datei zweimal gelesen wird. */
+function readIndex(string $dir): string
+{
+    static $cache = [];
+    static $parent = '';
+    if (dirname($dir) !== $parent) {
+        $cache = [];
+        $parent = dirname($dir);
+    }
+    return $cache[$dir] ??= readText(Source::find("$dir/index.html") ?? "$dir/index.html");
+}
+
+/** @return array<string, int> Autorennamen aller Bücher im Autorenordner mit ihrer Häufigkeit */
+function authorVariants(string $authorDir): array
+{
+    static $cache = [];
+    if (!isset($cache[$authorDir])) {
+        $names = [];
+        foreach (subDirs($authorDir) as $dir) {
+            if (Source::find("$dir/index.html") !== null) {
+                $name = tidyAuthor(readMeta(readIndex($dir))['author'][0] ?? '');
+                if ($name !== '') {
+                    $names[$name] = ($names[$name] ?? 0) + 1;
+                }
+            }
+        }
+        $cache = [$authorDir => $names];
+    }
+    return $cache[$authorDir];
+}
+
+/** Häufigste Schreibweise unter denen, die dieselbe Person meinen; bei Gleichstand die Autorenseite, dann die längere. */
+function commonName(array $variants, string $page): string
+{
+    $best = $page;
+    $bestRank = [0, 0, 0];
+    foreach ($variants as $name => $count) {
+        $name = (string) $name;
+        $rank = [$count, (int) ($name === $page), mb_strlen($name)];
+        if ($rank > $bestRank && samePerson($name, $page)) {
+            [$best, $bestRank] = [$name, $rank];
+        }
+    }
+    // Zwei Fälle, in denen die häufigste Schreibweise der Sammlung ungünstig ist.
+    return ['Jean Jaques Rousseau' => 'Jean Jacques Rousseau', 'Casanova' => 'Giacomo Casanova'][$best] ?? $best;
+}
+
+/** Behebt Tippreste der Quelle: „Selma Lagerlöf<", „Schiller, Friedrich", „andreas gryphius" */
+function tidyAuthor(string $name): string
+{
+    $name = trim(cleanLine($name), ' <>],');
+    if (preg_match('/^([^ ,]+), ([^,]+)$/u', $name, $m) && preg_match('/^\p{Lu}/u', $m[2])
+        && !preg_match('/^(der|die|duc|marquis|graf|kronprinz|prinz|könig)\b/iu', $m[2])) {
+        $name = "$m[2] $m[1]";
+    }
+    return $name;
+}
+
+/** „Auguste (Luise) Supper geb. Schmitz" → „Auguste Supper", „Weiß, Ferdl" → „Ferdl Weiß" */
+function cleanAuthor(string $name): string
+{
+    $name = preg_replace(['/\([^)]*\)/u', '/(?<=\pL)\[([^]]*)\]/u', '/\[[^]]*\]/u', '/^Dr\. (med|phil|jur)\. /u'], ['', '$1', '', ''], $name);
+    $name = trim(cleanLine(preg_replace('/,?\s+(geb|gen)\.\s.*$/u', '', $name)), ' ,');
+    return tidyAuthor($name);
+}
+
+function foldName(string $s): string
+{
+    $s = mb_strtolower($s);
+    $s = strtr($s, ['ä' => 'ae', 'ö' => 'oe', 'ü' => 'ue', 'ß' => 'ss', 'ø' => 'oe', 'æ' => 'ae', 'å' => 'a', 'é' => 'e', 'è' => 'e',
+        'ê' => 'e', 'ë' => 'e', 'á' => 'a', 'à' => 'a', 'â' => 'a', 'ç' => 'c', 'č' => 'c', 'ć' => 'c', 'ô' => 'o', 'ó' => 'o', 'ò' => 'o',
+        'í' => 'i', 'î' => 'i', 'ï' => 'i', 'ú' => 'u', 'û' => 'u', 'ù' => 'u', 'ñ' => 'n', 'ń' => 'n', 'š' => 's', 'ś' => 's', 'ž' => 'z',
+        'ř' => 'r', 'ł' => 'l', 'ý' => 'y']);
+    return trim(preg_replace('/[^a-z]+/', ' ', $s));
+}
+
+/**
+ * Vorsichtiger Vergleich: true nur, wenn der Nachname passt und die Vornamen sich nicht
+ * widersprechen. Pseudonyme, Mitautoren und Herausgeber ergeben false und bleiben so erhalten.
+ */
+function samePerson(string $book, string $page): bool
+{
+    // Verschiedene Personen mit fast gleichem Namen, geprüft an der Sammlung.
+    if (in_array($book, ['Paul Oskar Höcker', 'Hans Hyan', 'Carl Jakob Burckhardt'], true) && $book !== $page) {
+        return false;
+    }
+    if (preg_match('~[/;&+(),]| [-–] |\b(und|u\.|and|et|hrsg|herausgegeben|bearbeitet|nach|verschiedene)\b~iu', $book)) {
+        return false;
+    }
+    // Vater und Sohn: nur ein ausdrücklicher Widerspruch trennt.
+    $suffix = '/,?\s+(d\. ?Ä\w*\.?|d\. ?J\w*\.?|der Ältere|der Jüngere|Vater|père|Sohn|fils)$/iu';
+    $gen = fn (string $n) => preg_match($suffix, $n, $m) ? (preg_match('/Ä|Vater|père/iu', $m[1]) ? 1 : 2) : 0;
+    if ($gen($book) !== 0 && $gen($book) !== $gen($page)) {
+        return false;
+    }
+    [$book, $page] = preg_replace($suffix, '', [$book, $page]);
+    $split = function (string $name): array {
+        $words = preg_split('/[\s.]+/u', cleanAuthor($name), -1, PREG_SPLIT_NO_EMPTY);
+        $words = array_map(foldName(...), $words);
+        $skip = ['', 'von', 'van', 'vom', 'zu', 'zur', 'zum', 'de', 'der', 'den', 'du', 'des', 'la', 'le', 'd', 'graf', 'graefin', 'freiherr', 'freiherrn', 'freyherr',
+            'freiin', 'freifrau', 'baron', 'baronin', 'ritter', 'edler', 'fuerst', 'dr', 'prof', 'sir', 'lord', 'lady'];
+        $words = array_values(array_filter($words, fn ($w) => !in_array($w, $skip, true)));
+        $last = array_pop($words) ?? '';
+        return [$last, $words ? explode(' ', implode(' ', $words)) : []];
+    };
+    [$lastA, $firstA] = $split($book);
+    [$lastB, $firstB] = $split($page);
+    // Ähnlich geschrieben: Dostojewski/Dostojewskij, Rudolph/Rudolf, Carl/Karl.
+    $norm = fn (string $w) => strtr($w, ['ph' => 'f', 'th' => 't', 'ck' => 'k', 'c' => 'k', 'y' => 'i', 'j' => 'i', ' ' => '']);
+    $like = function (string $a, string $b) use ($norm): bool {
+        [$a, $b] = [$norm($a), $norm($b)];
+        $len = min(strlen($a), strlen($b));
+        foreach ([['leo', 'lew', 'lev'], ['iulius', 'iules'], ['iohann', 'iohannes', 'ioh'], ['nikolaus', 'nikolai']] as $same) {
+            if (in_array($a, $same, true) && in_array($b, $same, true)) {
+                return true;
+            }
+        }
+        return $a === $b || ($len >= 4 && $a[0] === $b[0] && levenshtein($a, $b) <= ($len >= 8 ? 2 : 1));
+    };
+    if ($lastA === '' || $lastB === '') {
+        return false;
+    }
+    $partOf = fn (string $a, string $b) => str_contains($b, ' ') && in_array($a, explode(' ', $b), true) && strlen($a) >= 4;
+    if (!$like($lastA, $lastB) && !($firstA && $firstB && ($partOf($lastA, $lastB) || $partOf($lastB, $lastA)))) {
+        return false;
+    }
+    // Jeder Vorname der kürzeren Liste muss der Reihe nach in der längeren vorkommen, ein Kürzel genügt.
+    [$short, $long] = count($firstA) <= count($firstB) ? [$firstA, $firstB] : [$firstB, $firstA];
+    $pos = 0;
+    foreach ($short as $w) {
+        while ($pos < count($long)) {
+            $o = $long[$pos++];
+            if ($like($w, $o) || ((strlen($w) === 1 || strlen($o) === 1 || strlen($w) === 2 || strlen($o) === 2)
+                && (str_starts_with($norm($o), $norm($w)) || str_starts_with($norm($w), $norm($o))))) {
+                continue 2;
+            }
+        }
+        return false;
+    }
+    return true;
 }
 
 /**
@@ -231,10 +561,7 @@ function authorSort(string $author, string $slug): ?string
     if ($slug === '' || $author === '' || preg_match('~[,/;&]| und ~u', $author)) {
         return null;
     }
-    $fold = fn (string $s) => preg_replace('/[^a-z]/', '', strtolower(strtr($s, [
-        'ä' => 'ae', 'ö' => 'oe', 'ü' => 'ue', 'Ä' => 'ae', 'Ö' => 'oe', 'Ü' => 'ue', 'ß' => 'ss',
-        'é' => 'e', 'è' => 'e', 'ê' => 'e', 'á' => 'a', 'à' => 'a', 'ç' => 'c', 'ô' => 'o', 'ó' => 'o',
-    ])));
+    $fold = fn (string $s) => str_replace(' ', '', foldName($s));
     $slug = $fold($slug);
     $words = explode(' ', $author);
     foreach ($words as $i => $word) {
@@ -269,9 +596,29 @@ class ChapterConverter
         foreach (iterator_to_array(parseHtml($html)->getElementsByTagName('body')) as $body) {
             $this->children($body, $this->body, false, false);
         }
+        $this->wrapLooseText();
         // Schleife statt foreach: Anmerkungen können selbst Anmerkungen enthalten.
         for ($i = 0; $i < count($this->notes); $i++) {
             $this->body->appendChild($this->notes[$i]);
+        }
+    }
+
+    /** Text, der in der Quelle in keinem Absatz steht, bekommt einen. */
+    private function wrapLooseText(): void
+    {
+        $run = [];
+        foreach ([...iterator_to_array($this->body->childNodes, false), null] as $node) {
+            $inline = $node instanceof DOMText || ($node instanceof DOMElement && !in_array($node->tagName, BLOCK_TAGS, true) && !self::hasBlock($node));
+            if ($inline) {
+                $run[] = $node;
+                continue;
+            }
+            if (cleanLine(implode('', array_map(fn ($n) => $n->textContent, $run))) !== '') {
+                $p = $this->el('p');
+                $this->body->insertBefore($p, $run[0]);
+                array_map(fn ($n) => $p->appendChild($n), $run);
+            }
+            $run = [];
         }
     }
 
@@ -322,6 +669,19 @@ class ChapterConverter
             $this->note($parent, $inLink, 'footnote', fn (DOMElement $to) => $this->children($src, $to, false, false));
             return;
         }
+        // Seitenzahlen der Druckausgabe blendet das Original per CSS aus. Hier bleiben sie als
+        // unsichtbare Marke erhalten, sonst stünden sie mitten im Satz.
+        if ($tag === 'a' && $src->getAttribute('class') === 'pageref' && mb_strlen($page = squash($src->textContent)) <= 12) {
+            $mark = $this->el('span');
+            $parent->appendChild($mark);
+            $this->attributes($src, $mark, '');
+            if ($page !== '') {
+                $mark->setAttribute('title', $page);
+                $mark->setAttributeNS(EPUB_NS, 'epub:type', 'pagebreak');
+                $mark->setAttribute('role', 'doc-pagebreak');
+            }
+            return;
+        }
         if ($tag === 'img') {
             $this->img($src, $parent);
             return;
@@ -332,7 +692,7 @@ class ChapterConverter
         }
 
         $map = ['center' => ['div', 'center'], 'font' => ['span', ''], 'nobr' => ['span', ''], 'big' => ['span', 'big'],
-            'tt' => ['code', ''], 'strike' => ['s', ''], 'acronym' => ['abbr', ''], 'form' => ['div', ''],
+            'tt' => ['span', 'tt'], 'strike' => ['s', ''], 'acronym' => ['abbr', ''], 'form' => ['div', ''],
             'fieldset' => ['div', ''], 'address' => ['div', '']];
         $known = ['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'table', 'caption',
             'tr', 'td', 'th', 'blockquote', 'pre', 'hr', 'section', 'article', 'figure', 'figcaption', 'a', 'span', 'i',
@@ -463,7 +823,7 @@ class ChapterConverter
             $id = $this->ids[$name] ?? null;
             if ($id === null) {
                 $id = preg_replace('/[^A-Za-z0-9_.-]/', '_', $name);
-                if (!preg_match('/^[A-Za-z_]/', $id)) {
+                if (!preg_match('/^[A-Za-z]/', $id)) {
                     $id = "x$id";
                 }
                 if (!$out->hasAttribute('id')) {
@@ -649,16 +1009,17 @@ class ImageStore
     public function add(string $src): ?string
     {
         $file = str_replace('\\', '/', rawurldecode(preg_replace('/[?#].*$/s', '', trim($src))));
-        $real = $file === '' || preg_match('~^([a-z]+:|/)~i', $file) ? false : realpath("$this->dir/$file");
-        if ($real === false || !is_file($real)) {
+        $real = $file === '' || preg_match('~^([a-z]+:|/)~i', $file) ? null : Source::find(normalizePath("$this->dir/$file"));
+        if ($real === null || Source::isDir($real)) {
             $this->warnings[] = "Bild fehlt: $src";
             return null;
         }
         if (isset($this->images[$real])) {
             return $this->images[$real]['path'];
         }
-        $data = file_get_contents($real);
-        $mime = @getimagesizefromstring($data)['mime'] ?? '';
+        $data = Source::read($real);
+        $info = @getimagesizefromstring($data) ?: [0, 0];
+        $mime = $info['mime'] ?? '';
         $ext = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/gif' => 'gif', 'image/webp' => 'webp'][$mime] ?? null;
         if ($ext === null && function_exists('imagecreatefromstring') && ($gd = @imagecreatefromstring($data))) {
             ob_start();
@@ -670,9 +1031,141 @@ class ImageStore
             return null;
         }
         $path = sprintf('images/img%04d.%s', count($this->images) + 1, $ext);
-        $this->images[$real] = ['path' => $path, 'mime' => $mime, 'data' => $data];
+        $this->images[$real] = ['path' => $path, 'mime' => $mime, 'data' => $data,
+            'size' => [$info[0], $info[1]], 'name' => basename($real)];
         return $path;
     }
+
+    /**
+     * Erstes echtes Titelbild. Verlagslogos und Zierlinien sind zu klein oder quer. Ohne eigene
+     * Titelseite zählt nur ein Bild, das auch so heißt, sonst würde eine Illustration zum Cover.
+     */
+    public function findCover(bool $isTitlepage): ?string
+    {
+        foreach ($this->images as $img) {
+            [$w, $h] = $img['size'];
+            if ($w >= 150 && $h >= 250 && $h > $w && $h < 3 * $w && ($isTitlepage || preg_match('/titel|title|cover|front|umschlag/i', $img['name']))) {
+                return $img['path'];
+            }
+        }
+        return null;
+    }
+}
+
+// ---------------------------------------------------------------- Cover
+
+/** Schriftdatei für erzeugte Cover, null wenn keine gefunden wird. */
+function coverFont(bool $bold): ?string
+{
+    $windows = str_replace('\\', '/', getenv('SystemRoot') ?: 'C:/Windows') . '/Fonts';
+    $fonts = $bold
+        ? ["$windows/georgiab.ttf", "$windows/timesbd.ttf", '/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf', '/usr/share/fonts/dejavu/DejaVuSerif-Bold.ttf',
+            '/usr/local/share/fonts/dejavu/DejaVuSerif-Bold.ttf', '/System/Library/Fonts/Supplemental/Georgia Bold.ttf']
+        : ["$windows/georgia.ttf", "$windows/times.ttf", '/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf', '/usr/share/fonts/dejavu/DejaVuSerif.ttf',
+            '/usr/local/share/fonts/dejavu/DejaVuSerif.ttf', '/System/Library/Fonts/Supplemental/Georgia.ttf'];
+    foreach ($fonts as $font) {
+        if (is_file($font)) {
+            return $font;
+        }
+    }
+    return null;
+}
+
+function canMakeCovers(): bool
+{
+    return function_exists('imagettftext') && coverFont(true) !== null && coverFont(false) !== null;
+}
+
+/**
+ * Bricht Text um und wählt die größte Schrift, mit der er in das Feld passt.
+ *
+ * @return array{0: string[], 1: int} Zeilen und Schriftgröße
+ */
+function fitText(string $text, string $font, int $width, int $height, int $max, int $min): array
+{
+    $measure = function (string $s, int $size) use ($font): int {
+        $box = imagettfbbox($size, 0, $font, $s);
+        return $box[2] - $box[0];
+    };
+    for ($size = $max; ; $size -= 2) {
+        $lines = [];
+        $line = '';
+        $fits = true;
+        // Nach Bindestrichen darf umbrochen werden.
+        foreach (preg_split('/ |(?<=\pL-)(?=\pL)/u', $text, -1, PREG_SPLIT_OFFSET_CAPTURE) as [$word, $offset]) {
+            $glue = $offset > 0 && $text[$offset - 1] === ' ' ? ' ' : '';
+            if ($line !== '' && $measure($line . $glue . $word, $size) > $width) {
+                $lines[] = $line;
+                $line = $word;
+            } else {
+                $line = $line === '' ? $word : $line . $glue . $word;
+            }
+            $fits = $fits && $measure($line, $size) <= $width;
+        }
+        $lines[] = $line;
+        if ($fits && count($lines) * $size * 1.5 <= $height) {
+            return [$lines, $size];
+        }
+        if ($size <= $min) {
+            break;
+        }
+    }
+    // Überlange Titel: kürzen, einzelne überlange Wörter hart kürzen.
+    $keep = max(1, (int) floor($height / ($size * 1.5)));
+    if (count($lines) > $keep) {
+        $lines = array_slice($lines, 0, $keep);
+        $lines[$keep - 1] .= ' …';
+    }
+    foreach ($lines as &$l) {
+        while (mb_strlen($l) > 2 && $measure($l, $size) > $width) {
+            $l = rtrim(mb_substr($l, 0, -2), ' …') . '…';
+        }
+    }
+    return [$lines, $size];
+}
+
+/** Schlichtes Cover: Autor und Titel auf hellem Feld, Rahmenfarbe je Autor. Auch in Graustufen gut lesbar. */
+function makeCover(string $author, string $title): ?string
+{
+    if (!canMakeCovers()) {
+        return null;
+    }
+    [$w, $h] = [900, 1350];
+    $img = imagecreatetruecolor($w, $h);
+    $palette = [[38, 70, 83], [94, 48, 35], [52, 78, 65], [88, 47, 74], [40, 54, 98], [112, 66, 20], [70, 70, 70], [110, 30, 40]];
+    [$r, $g, $b] = $palette[crc32($author) % count($palette)];
+    $frame = imagecolorallocate($img, $r, $g, $b);
+    $paper = imagecolorallocate($img, 247, 243, 233);
+    $ink = imagecolorallocate($img, 25, 25, 25);
+    imagefilledrectangle($img, 0, 0, $w, $h, $frame);
+    imagefilledrectangle($img, 60, 60, $w - 61, $h - 61, $paper);
+    imagesetthickness($img, 4);
+    imagerectangle($img, 82, 82, $w - 83, $h - 83, $frame);
+
+    $draw = function (array $lines, int $size, string $font, int $top, int $height, int $color) use ($img, $w): void {
+        $step = $size * 1.5;
+        $y = $top + ($height - count($lines) * $step) / 2 + $size * 1.2;
+        foreach ($lines as $line) {
+            $box = imagettfbbox($size, 0, $font, $line);
+            imagettftext($img, $size, 0, (int) (($w - ($box[2] - $box[0])) / 2 - $box[0]), (int) $y, $color, $font, $line);
+            $y += $step;
+        }
+    };
+    $regular = coverFont(false);
+    $bold = coverFont(true);
+    if ($author !== 'Unbekannt') {
+        [$lines, $size] = fitText($author, $regular, 640, 230, 44, 20);
+        $draw($lines, $size, $regular, 130, 230, $ink);
+        imagefilledrectangle($img, $w / 2 - 70, 385, $w / 2 + 70, 389, $frame);
+    }
+    [$lines, $size] = fitText($title, $bold, 660, 640, 68, 24);
+    $draw($lines, $size, $bold, 420, 640, $ink);
+    imagettftext($img, 20, 0, (int) (($w - (imagettfbbox(20, 0, $regular, 'Projekt Gutenberg-DE')[2])) / 2), $h - 130, $frame, $regular, 'Projekt Gutenberg-DE');
+
+    imagetruecolortopalette($img, false, 32);
+    ob_start();
+    imagepng($img, null, 9);
+    return ob_get_clean();
 }
 
 // ---------------------------------------------------------------- EPUB schreiben
@@ -695,8 +1188,8 @@ function convertBook(array $book, string $target, string $signature): array
         $source = extractBody(readText("{$book['dir']}/{$info['file']}"), $warnings, $info['file']);
         $conv = new ChapterConverter($source, $images->add(...));
         $isTitle = strcasecmp($info['file'], 'titlepage.html') === 0;
-        if ($isTitle && $images->images) {
-            $cover = reset($images->images)['path'];
+        if ($i === 0) {
+            $cover = $images->findCover($isTitle);
         }
         $chapters[] = $info + ['conv' => $conv, 'source' => plainText($source), 'isTitle' => $isTitle,
             'path' => sprintf('text/%04d.xhtml', $i + 1), 'headings' => $isTitle ? [] : $conv->headings()];
@@ -708,9 +1201,9 @@ function convertBook(array $book, string $target, string $signature): array
     }
 
     // HTML-Dateien, die in keinem Verzeichnis stehen. Kopien der Titelseite sind normal.
-    foreach (glob(globEscape($book['dir']) . '/*.html') ?: [] as $file) {
-        $name = basename($file);
-        if (strcasecmp($name, 'index.html') === 0 || str_contains($name, '_-_') || isset($byName[strtolower(basename($name, '.html'))])) {
+    foreach (Source::list($book['dir']) as $name) {
+        $file = "{$book['dir']}/$name";
+        if (!preg_match('/\.html$/i', $name) || strcasecmp($name, 'index.html') === 0 || str_contains($name, '_-_') || isset($byName[strtolower(pathinfo($name, PATHINFO_FILENAME))])) {
             continue;
         }
         $ignore = [];
@@ -774,13 +1267,12 @@ function convertBook(array $book, string $target, string $signature): array
         }
     }
 
+    if ($cover === null && ($data = makeCover($book['author'], $book['title'])) !== null) {
+        $cover = 'images/cover.png';
+        $images->images['cover'] = ['path' => $cover, 'mime' => 'image/png', 'data' => $data];
+    }
     writeEpub($target, $book, $files, $images->images, $cover, nestToc($toc), $signature);
     return $warnings;
-}
-
-function globEscape(string $path): string
-{
-    return preg_replace('/[\[\]*?{}]/', '[$0]', $path);
 }
 
 /** Verschachtelt die flache Liste anhand der Überschriftenstufen. */
@@ -941,7 +1433,9 @@ function compareText(string $expected, string $xhtml): ?string
                 $out .= $c->data;
             } elseif ($c instanceof DOMElement) {
                 $class = $c->getAttribute('class');
-                if (str_starts_with($class, 'noteref ')) {
+                if ($class === 'pageref' && $c->tagName === 'span') {
+                    $out .= $c->getAttribute('title');
+                } elseif (str_starts_with($class, 'noteref ')) {
                     $out .= $class === 'noteref footnote' ? $walk($notes[$c->getAttribute('id')]->lastChild) : '';
                 } elseif ($class !== 'missing-image' && !($c->tagName === 'aside' && str_starts_with($class, 'note '))) {
                     $out .= $walk($c);
@@ -960,24 +1454,20 @@ function compareText(string $expected, string $xhtml): ?string
 
 // ---------------------------------------------------------------- Sammlung
 
-/** @return string[] alle Ordner mit index.html */
-function findBookDirs(string $root): array
+/**
+ * Unterordner. Namen mit bekannter Dateiendung werden gar nicht erst abgefragt.
+ *
+ * @return string[]
+ */
+function subDirs(string $dir): array
 {
-    $found = [];
-    $stack = [$root];
-    while ($stack) {
-        $dir = array_pop($stack);
-        if (is_file("$dir/index.html")) {
-            $found[] = $dir;
-        }
-        foreach (@scandir($dir) ?: [] as $name) {
-            if ($name[0] !== '.' && is_dir("$dir/$name") && !is_link("$dir/$name")) {
-                $stack[] = "$dir/$name";
-            }
+    $dirs = [];
+    foreach (Source::list($dir) as $name) {
+        if ($name[0] !== '.' && !preg_match('/\.(html?|gif|jpe?g|png|css|js|epub|mobi|pdf|txt|zip|ico)$/i', $name) && Source::isDir("$dir/$name")) {
+            $dirs[] = "$dir/$name";
         }
     }
-    sort($found);
-    return $found;
+    return $dirs;
 }
 
 /** Kurzname wie „abraham/fabeln", unabhängig davon, mit welchem Oberordner gestartet wurde. */
@@ -1000,10 +1490,22 @@ function safeName(string $s, int $max = 90): string
 function signature(array $book): string
 {
     $state = G2E_VERSION;
-    $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($book['dir'], FilesystemIterator::SKIP_DOTS));
     $files = [];
-    foreach ($it as $f) {
-        $files[] = $it->getSubPathname() . '|' . $f->getSize() . '|' . $f->getMTime();
+    $stack = [''];
+    while ($stack) {
+        $sub = array_pop($stack);
+        foreach (Source::list($book['dir'] . $sub) as $name) {
+            if (str_contains($name, '_-_')) {
+                continue; // Ausgabe der älteren Skripte
+            }
+            $path = "{$book['dir']}$sub/$name";
+            $stat = Source::attempt(fn () => stat($path), $path);
+            if (($stat['mode'] & 0170000) === 0040000) {
+                $stack[] = "$sub/$name";
+            } else {
+                $files[] = "$sub/$name|{$stat['size']}|{$stat['mtime']}";
+            }
+        }
     }
     sort($files);
     return 'gutenberg2epub source=' . sha1(sourceName($book['dir'])) . ' state=' . sha1($state . implode("\n", $files));
@@ -1021,79 +1523,134 @@ function existingSignature(string $path): string
     return preg_match('/<!-- (gutenberg2epub source=\w+ state=\w+) -->/', $opf, $m) ? $m[1] : '';
 }
 
-/** @return array{ok: int, skipped: int, warned: int, failed: int} */
+/** Sucht einen freien oder schon zu diesem Buch gehörenden Dateinamen. */
+function chooseTarget(array $book, string $output, string $signature, array $taken): string
+{
+    [, $source] = explode(' ', $signature);
+    $base = "$output/" . safeName($book['author'], 60) . '/' . safeName($book['author'] . ' - ' . $book['title']);
+    // Gleicher Autor und Titel, anderes Buch: Ordnername anhängen statt überschreiben.
+    foreach (['', ' (' . safeName(basename($book['dir'])) . ')', ' (' . safeName(str_replace('/', '-', sourceName($book['dir']))) . ')'] as $suffix) {
+        $try = "$base$suffix.epub";
+        if (!isset($taken[mb_strtolower($try)]) && (!is_file($try) || str_contains(existingSignature($try), " $source "))) {
+            return $try;
+        }
+    }
+    throw new BookException("Dateiname schon durch eine fremde Datei belegt: $base.epub");
+}
+
+function duration(float $seconds): string
+{
+    $min = (int) ceil($seconds / 60);
+    return $min < 60 ? "$min min" : intdiv($min, 60) . ' h ' . $min % 60 . ' min';
+}
+
+/**
+ * Arbeitet die Sammlung Ordner für Ordner ab. Das Protokoll wird laufend fortgeschrieben, damit
+ * nach einem Abbruch nichts fehlt; ein neuer Lauf hängt einen neuen Abschnitt an.
+ *
+ * @return array{ok: int, skipped: int, warned: int, failed: int}
+ */
 function convertCollection(string $input, string $output, bool $force = false, ?callable $say = null): array
 {
     $say ??= function (string $line): void {
     };
     $stats = ['ok' => 0, 'skipped' => 0, 'warned' => 0, 'failed' => 0];
-    $log = [];
     $GLOBALS['g2eUnknownClasses'] = [];
     if (!is_dir($output) && !@mkdir($output, 0777, true)) {
         throw new BookException("Ausgabeordner nicht anlegbar: $output");
     }
+    $logFile = "$output/protokoll.txt";
+    $log = function (string $text) use ($logFile): void {
+        file_put_contents($logFile, "$text\n", FILE_APPEND);
+    };
+    $log((is_file($logFile) ? "\n" : '') . '=== Lauf vom ' . date('d.m.Y H:i') . "  $input");
 
-    $dirs = findBookDirs($input);
-    $total = count($dirs);
+    Source::$root = $input;
+    Source::$say = $say;
     $taken = [];
-    foreach ($dirs as $i => $dir) {
-        $prefix = sprintf('[%d/%d] ', $i + 1, $total);
-        try {
-            $book = readBook($dir);
-            if ($book === null) {
-                $log[] = "KEIN BUCH  $dir";
-                continue;
-            }
-            $signature = signature($book);
-            $source = strtok($signature, ' ') . ' ' . strtok(' ');
-            $base = "$output/" . safeName($book['author'], 60) . '/' . safeName($book['author'] . ' - ' . $book['title']);
-            // Gleicher Autor und Titel, anderes Buch: Ordnername anhängen statt überschreiben.
-            $target = null;
-            foreach (['', ' (' . safeName(basename($dir)) . ')', ' (' . safeName(str_replace('/', '-', sourceName($dir))) . ')'] as $suffix) {
-                $try = "$base$suffix.epub";
-                $old = is_file($try) ? existingSignature($try) : null;
-                if (!isset($taken[mb_strtolower($try)]) && ($old === null || str_starts_with($old, "$source "))) {
-                    $target = $try;
-                    break;
+    $aborted = null;
+    $workTime = 0.0;
+    $workedDirs = 0;
+    try {
+        // Der Startordner selbst kann ein Buch sein, sonst zählt jeder Unterordner als ein Schritt.
+        $steps = array_merge([$input], subDirs($input));
+        $isRoot = true;
+        foreach ($steps as $i => $step) {
+            $started = microtime(true);
+            $before = $stats['ok'];
+            $stack = [$step];
+            while ($stack) {
+                $dir = array_pop($stack);
+                $book = null;
+                try {
+                    $index = Source::find("$dir/index.html");
+                    $book = $index ? readBook($dir) : null;
+                    if ($book === null) {
+                        if ($index) {
+                            $log("KEIN BUCH  $dir");
+                        }
+                        if (!$isRoot) {
+                            array_push($stack, ...array_reverse(subDirs($dir)));
+                        }
+                        continue;
+                    }
+                    $signature = signature($book);
+                    $target = chooseTarget($book, $output, $signature, $taken);
+                    $taken[mb_strtolower($target)] = true;
+                    if (!$force && is_file($target) && existingSignature($target) === $signature) {
+                        $stats['skipped']++;
+                        continue;
+                    }
+                    $warnings = convertBook($book, $target, $signature);
+                    if ($book['author'] !== $book['authorInSource']) {
+                        $log("AUTOR      $dir\n           " . ($book['authorInSource'] ?: '(leer)') . " → {$book['author']}");
+                    }
+                    $stats['ok']++;
+                    $eta = $workedDirs >= 5 ? ', noch ca. ' . duration($workTime / $workedDirs * (count($steps) - $i)) : '';
+                    $say('[Ordner ' . max(1, $i) . '/' . max(1, count($steps) - 1) . "$eta] " . basename($target, '.epub'));
+                    if ($warnings) {
+                        $stats['warned']++;
+                        $log("WARNUNG    $dir\n           " . implode("\n           ", $warnings));
+                        foreach ($warnings as $w) {
+                            $say("    Warnung: $w");
+                        }
+                    }
+                } catch (SourceGoneException $e) {
+                    throw $e;
+                } catch (Throwable $e) {
+                    $stats['failed']++;
+                    $log("FEHLER     $dir\n           " . $e->getMessage());
+                    $say("    FEHLER $dir: " . $e->getMessage());
                 }
             }
-            if ($target === null) {
-                throw new BookException("Dateiname schon durch eine fremde Datei belegt: $base.epub");
+            if ($isRoot && $book !== null) {
+                break;
             }
-            $taken[mb_strtolower($target)] = true;
-            if (!$force && $old === $signature) {
-                $stats['skipped']++;
-                continue;
+            $isRoot = false;
+            if ($stats['ok'] > $before) {
+                $workTime += microtime(true) - $started;
+                $workedDirs++;
             }
-            $warnings = convertBook($book, $target, $signature);
-            $stats['ok']++;
-            $say($prefix . substr($target, strlen($output) + 1));
-            if ($warnings) {
-                $stats['warned']++;
-                $log[] = "WARNUNG    $dir";
-                foreach ($warnings as $w) {
-                    $log[] = "           $w";
-                    $say("    Warnung: $w");
-                }
-            }
-        } catch (Throwable $e) {
-            $stats['failed']++;
-            $log[] = "FEHLER     $dir\n           " . $e->getMessage();
-            $say("{$prefix}FEHLER $dir: " . $e->getMessage());
         }
+    } catch (SourceGoneException $e) {
+        $aborted = $e;
+        $stats['failed']++;
     }
 
     $summary = "{$stats['ok']} erzeugt (davon {$stats['warned']} mit Warnungen), {$stats['skipped']} unverändert übersprungen, {$stats['failed']} fehlgeschlagen";
-    $text = date('Y-m-d H:i') . "  $input\n$summary\n\n" . implode("\n", $log) . "\n";
+    if ($aborted) {
+        $summary = 'ABGEBROCHEN, ' . $aborted->getMessage() . "\nEinfach denselben Befehl neu starten, fertige Bücher werden übersprungen.\n$summary";
+    }
+    $text = $summary;
     if ($GLOBALS['g2eUnknownClasses']) {
         arsort($GLOBALS['g2eUnknownClasses']);
-        $text .= "\nCSS-Klassen ohne eigene Gestaltung (Anzahl Kapitel):\n";
+        $text .= "\nCSS-Klassen ohne eigene Gestaltung (Anzahl Kapitel):";
         foreach ($GLOBALS['g2eUnknownClasses'] as $class => $n) {
-            $text .= "  $class: $n\n";
+            $text .= "\n  $class: $n";
         }
     }
-    file_put_contents("$output/protokoll.txt", $text);
-    $say("\n$summary\nProtokoll: $output/protokoll.txt");
+    $log($text);
+    $say("\n$summary\nProtokoll: $logFile");
     return $stats;
 }
 
@@ -1118,11 +1675,20 @@ function main(array $argv): int
         fwrite(STDERR, "Ordner nicht gefunden: $input\n");
         return 2;
     }
+    if (!canMakeCovers()) {
+        echo "Hinweis: PHP-Erweiterung gd oder eine Schriftart fehlt, Bücher ohne Titelbild bekommen kein Cover.\n";
+    }
     ini_set('memory_limit', '1G');
+    date_default_timezone_set('Europe/Berlin');
     $output = rtrim(str_replace('\\', '/', $args[1] ?? 'epub'), '/');
-    $stats = convertCollection($input, $output, $force, function (string $line): void {
-        echo $line, "\n";
-    });
+    try {
+        $stats = convertCollection($input, $output, $force, function (string $line): void {
+            echo $line, "\n";
+        });
+    } catch (RuntimeException $e) {
+        fwrite(STDERR, $e->getMessage() . "\n");
+        return 1;
+    }
     return $stats['failed'] ? 1 : 0;
 }
 

@@ -69,6 +69,10 @@ try {
     // Die Kopfzeile mit dem Autor darf hier stehen bleiben: lieber zu viel Text als zu wenig.
     check('ohne Leisten: Text da, Navigation weg, Warnung', plainText($body) === 'AutorEinsAB' && count($w) === 1, plainText($body));
 
+    $w = [];
+    $body = extractBody(str_replace('<h5>Autor</h5>', '<h5>Autor</h5><a style="float: right;" href="../../autoren/namen/x.html">Autor</a><br/>', page('<h3>Eins</h3><p>A</p>', '', false)), $w, 'x');
+    check('Buch aus einem Kapitel: beginnt nach dem Autorenlink, keine Warnung', str_ends_with(plainText($body), 'EinsA') && !$w, plainText($body));
+
     echo "Umwandlung\n";
     $nasty = [
         'Tabelle im Absatz' => '<p>a<table><tr><td>b</td></tr></table>c</p>',
@@ -86,6 +90,8 @@ try {
         'unbekannte Tags' => '<blink>a<foo:bar>b</foo:bar></blink><!-- weg --><script>if (a<b) x();</script>',
         'pre' => "<pre>a\n  b<p>c</p></pre>",
         'IDs' => '<a name="1 a">a</a><p id="1 a">b</p><a id="y" name="z">c</a>',
+        'Text ohne Absatz' => 'lose <i>Worte</i><h3>A</h3><a name="_x"></a>noch <b>mehr</b><p>x</p>Ende',
+        'Seitenzahl' => '<p>Hallen <a name="page010"></a><a class="pageref">10</a> gegangen</p>',
         'leer' => '<p> </p><ul></ul><table></table>',
     ];
     $dom = new DOMDocument();
@@ -104,6 +110,11 @@ try {
         $ids = array_map(fn ($a) => $a->value, iterator_to_array($xp->query('//@id'), false));
         check($name, $diff === null && $bad === 0 && count($ids) === count(array_unique($ids)), $diff ?? $out);
     }
+    $conv = new ChapterConverter('<p>Hallen <a class="pageref">10</a> gegangen</p>', fn () => null);
+    check('Seitenzahl steht nicht im Lesetext', squash($conv->body->textContent) === 'Hallengegangen');
+    $conv = new ChapterConverter('<h2>Erster Teil</h2><h3>I<span class="footnote">n</span></h3><h3>Die Ankunft</h3><p>x</p><h3>II</h3>', fn () => null);
+    $conv = new ChapterConverter('lose <i>Worte</i><p>x</p>', fn () => null);
+    check('loser Text bekommt einen Absatz', $conv->body->firstChild->tagName === 'p' && $conv->body->firstChild->textContent === 'lose Worte');
     $conv = new ChapterConverter('<h2>Erster Teil</h2><h3>I<span class="footnote">n</span></h3><h3>Die Ankunft</h3><p>x</p><h3>II</h3>', fn () => null);
     check('Überschriften', array_map(fn ($h) => $h['level'] . $h['text'], $conv->headings()) === ['2Erster Teil', '3I – Die Ankunft', '3II']);
 
@@ -145,6 +156,103 @@ try {
     file_put_contents($a, 'fremde Datei');
     convertCollection("$tmp/in", "$tmp/out");
     check('fremde Datei bleibt unangetastet', file_get_contents($a) === 'fremde Datei');
+
+    echo "Autorennamen\n";
+    foreach ([
+        ['F. M. Dostojewskij', 'Fjodor Michailowitsch Dostojewski'], ['Dostojewski', 'Fjodor Michailowitsch Dostojewski'],
+        ['Schiller, Friedrich', 'Friedrich Schiller'], ['Carl Gutzkow', 'Karl Gutzkow'], ['Graf Leo N.Tolstoi', 'Lew Tolstoi'],
+        ['Edward Bulwer', 'Edward Bulwer-Lytton'], ['Alexander Dumas d. Ä.', 'Alexandre Dumas der Ältere'], ['Auguste Supper', 'Auguste (Luise) Supper geb. Schmitz'],
+    ] as [$a, $b]) {
+        check("gleich: $a", samePerson(tidyAuthor($a), $b));
+    }
+    foreach ([
+        ['Klabund', 'Alfred Henschke'], ['George Eliot', 'Mary Anne Evans'], ['Achim von Arnim und Clemens Brentano', 'Achim von Arnim'],
+        ['Arno Holz/Oskar Jerschke', 'Arno Holz'], ['Paul Oskar Höcker', 'Oskar Höcker'], ['Richard Schmidt', 'Johann Schmidt'],
+        ['Leo Tolstoi Sohn', 'Lew Tolstoi'], ['Alexander Dumas fils', 'Alexandre Dumas der Ältere'], ['Verschiedene Autoren', 'Oscar Wilde'],
+        ['Annette von Droste-Hülshoff, Levin Schücking', 'Levin Schücking'], ['von Stendhal - Henry Beyle', 'Henri Beyle'],
+    ] as [$a, $b]) {
+        check("verschieden: $a", !samePerson($a, $b));
+    }
+    check('häufigste Schreibweise gewinnt', commonName(['Friedrich Hebbel' => 3, 'Christian Friedrich Hebbel' => 1, 'Fremder' => 9], 'Christian Friedrich Hebbel') === 'Friedrich Hebbel');
+    mkdir("$tmp/namen/autoren/namen", 0777, true);
+    file_put_contents("$tmp/namen/autoren/namen/muster.html", '<h2 class="name">Erika Maria Muster</h2>');
+    foreach (['Erika Muster', 'Erika Muster', 'E. Muster', 'Erika Muster und Max Beispiel', ''] as $i => $name) {
+        makeBook("$tmp/namen/muster/b$i", ['k.html' => page('<h3>A</h3><p>x</p>')], "Buch $i", $name);
+    }
+    $stats = convertCollection("$tmp/namen", "$tmp/namenout");
+    $files = array_map(fn ($f) => substr($f, strlen("$tmp/namenout/")), glob("$tmp/namenout/*/*.epub"));
+    check('Bücher landen beim richtigen Autor', $files === ['Erika Maria Muster/Erika Maria Muster - Buch 4.epub', 'Erika Muster und Max Beispiel/Erika Muster und Max Beispiel - Buch 3.epub',
+        'Erika Muster/Erika Muster - Buch 0.epub', 'Erika Muster/Erika Muster - Buch 1.epub', 'Erika Muster/Erika Muster - Buch 2.epub'], $files);
+    check('Umbenennung steht im Protokoll', str_contains(file_get_contents("$tmp/namenout/protokoll.txt"), 'E. Muster → Erika Muster'));
+
+    echo "Cover\n";
+    if (canMakeCovers()) {
+        $png = function (int $w, int $h): string {
+            ob_start();
+            imagepng(imagecreatetruecolor($w, $h));
+            return ob_get_clean();
+        };
+        $img = '<p><img src="bild.png" alt=""></p><p>x</p>';
+        foreach ([['Titelbild', 'titlepage.html', 300, 450, 'images/img0001.png'], ['Logo', 'titlepage.html', 90, 120, 'images/cover.png'],
+            ['Querformat', 'titlepage.html', 500, 300, 'images/cover.png'], ['Illustration', 'kap.html', 300, 450, 'images/cover.png']] as [$name, $file, $w, $h, $want]) {
+            makeBook("$tmp/cov/x/$name", [$file => page($img)], $name);
+            file_put_contents("$tmp/cov/x/$name/bild.png", $png($w, $h));
+            convertCollection("$tmp/cov/x/$name", "$tmp/covout");
+            $epub = "$tmp/covout/Erika Muster/Erika Muster - $name.epub";
+            preg_match('/href="([^"]+)"[^>]*cover-image/', entry($epub, 'content.opf'), $m);
+            check($name, ($m[1] ?? '') === $want && getimagesizefromstring(entry($epub, $want)) !== false, $m);
+        }
+        foreach (['', '&', str_repeat('Langeswort', 30), str_repeat('viele Wörter ', 80), 'A-B-C', 'Ein  "Titel" – 𝄞'] as $t) {
+            check('Cover für „' . mb_substr($t, 0, 12) . '“', getimagesizefromstring((string) makeCover('Erika Muster', $t)) !== false);
+        }
+    }
+
+    echo "Netzwerkaussetzer\n";
+    Source::$root = "$tmp/in";
+    $n = 0;
+    $got = Source::attempt(function () use (&$n) {
+        return ++$n < 3 ? false : 'da';
+    }, 'x');
+    check('kurzer Fehler wird wiederholt', $got === 'da' && $n === 3);
+    $n = 0;
+    $got = Source::attempt(function () use (&$n) {
+        if (++$n === 1) {
+            trigger_error('read of 8192 bytes failed', E_USER_NOTICE);
+            return 'halbe Da';
+        }
+        return 'ganze Datei';
+    }, 'x');
+    check('halb gelesene Datei wird verworfen', $got === 'ganze Datei', $got);
+    check('fehlende Datei ist sicher null', Source::find("$tmp/in/muster/eins/nix/nix.gif") === null);
+    check('Pfade', normalizePath('//NAS/a/b/../c/./d') === '//NAS/a/c/d' && normalizePath('a/../../b') === '../b');
+
+    // Quelle verschwindet mitten im Lauf: nach dem ersten Buch wird der Ordner umbenannt.
+    makeBook("$tmp/weg/a/eins", ['k.html' => page('<h3>A</h3><p>x</p>')], 'Eins');
+    makeBook("$tmp/weg/b/zwei", ['k.html' => page('<h3>B</h3><p>x</p>')], 'Zwei');
+    makeBook("$tmp/weg/c/drei", ['k.html' => page('<h3>C</h3><p>x</p>')], 'Drei');
+    Source::$maxWait = 1;
+    $stats = convertCollection("$tmp/weg", "$tmp/wegout", false, function (string $l) use ($tmp) {
+        if (str_contains($l, 'Eins')) {
+            rename("$tmp/weg", "$tmp/weg2");
+        }
+    });
+    $log = file_get_contents("$tmp/wegout/protokoll.txt");
+    check('Quelle weg: Lauf bricht mit Meldung ab', $stats['ok'] === 1 && $stats['failed'] === 1 && str_contains($log, 'ABGEBROCHEN'), $log);
+    rename("$tmp/weg2", "$tmp/weg");
+    $stats = convertCollection("$tmp/weg", "$tmp/wegout");
+    check('Neustart macht weiter', $stats === ['ok' => 2, 'skipped' => 1, 'warned' => 0, 'failed' => 0], $stats);
+    check('Protokoll enthält beide Läufe', substr_count(file_get_contents("$tmp/wegout/protokoll.txt"), '=== Lauf') === 2);
+    Source::$maxWait = 60;
+    makeBook("$tmp/weg/d/vier", ['k.html' => page('<h3>D</h3><p>x</p>')], 'Vier');
+    makeBook("$tmp/weg/e/fuenf", ['k.html' => page('<h3>E</h3><p>x</p>')], 'Fünf');
+    $stats = convertCollection("$tmp/weg", "$tmp/wegout", false, function (string $l) use ($tmp) {
+        if (str_contains($l, 'Vier')) {
+            rename("$tmp/weg", "$tmp/weg2");
+        } elseif (str_contains($l, 'warte')) {
+            rename("$tmp/weg2", "$tmp/weg");
+        }
+    });
+    check('Quelle kommt zurück: kein Buch verloren', $stats === ['ok' => 2, 'skipped' => 3, 'warned' => 0, 'failed' => 0], $stats);
 
     echo "Beispielbücher\n";
     $stats = convertCollection(__DIR__ . '/../gutenberg', "$tmp/samples");
